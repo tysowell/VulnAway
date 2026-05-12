@@ -1,0 +1,9 @@
+# VulnAway has no runtime dependencies.
+#
+# Everything it needs ships with CPython 3.10+:
+#   urllib.request, json, csv, zipfile, argparse, pathlib, dataclasses
+#
+# To run the test suite:
+#   python -m unittest discover -s tests -v
+#
+# (Also stdlib only.)
