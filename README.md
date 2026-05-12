@@ -56,6 +56,12 @@ out/
 | `--ecosystem` | `pip` | Advisory ecosystem (`pip`, `npm`, `maven`, `go`, ...). |
 | `--out` | `out` | Output directory. |
 | `--all` | off | Non-interactive: run fetch + ZIPs + CSV and exit. |
+| `--list-ecosystems` | off | Print every ecosystem VulnAway knows about, then exit. |
+
+Don't remember the exact ecosystem string? Either run `python vulnaway.py
+--list-ecosystems` for a quick reference, or pick one from the numbered
+list inside the menu's **Configure** step (option 5) — typing the
+number is enough.
 
 ### Menu
 
@@ -93,7 +99,7 @@ without paying the network cost again.
 
 ```mermaid
 flowchart LR
-    GH["GitHub Advisories API<br/>api.github.com/advisories"] -->|paginated JSON<br/>(Link: rel=next)| F["fetch_advisories()"]
+    GH["GitHub Advisories API<br/>api.github.com/advisories"] -->|"paginated JSON<br/>(Link: rel=next)"| F["fetch_advisories()"]
     F --> C[("out/advisories_*.json<br/>cache")]
     C --> B["bucket_by_severity()"]
     B --> Z["write_zips()"]

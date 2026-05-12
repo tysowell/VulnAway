@@ -40,6 +40,8 @@ from typing import Any, Iterable, Iterator
 
 __all__ = [
     "Config",
+    "KNOWN_ECOSYSTEMS",
+    "ECOSYSTEM_NAMES",
     "fetch_advisories",
     "fetch_kev_cves",
     "bucket_by_severity",
@@ -76,6 +78,27 @@ _API_TO_BUCKET = {
     "high": "high",
     "critical": "critical",
 }
+
+# GitHub Advisory Database ecosystems accepted by the `ecosystem` query
+# parameter. Sourced from:
+# https://docs.github.com/en/rest/security-advisories/global-advisories
+# Kept as an ordered tuple so the CLI can show a stable numbered menu.
+KNOWN_ECOSYSTEMS: tuple[tuple[str, str], ...] = (
+    ("actions", "GitHub Actions"),
+    ("composer", "PHP (Packagist)"),
+    ("erlang", "Erlang / Elixir (Hex)"),
+    ("go", "Go modules"),
+    ("maven", "Java (Maven Central)"),
+    ("npm", "JavaScript / Node (npm)"),
+    ("nuget", ".NET (NuGet)"),
+    ("other", "Uncategorised / no registry"),
+    ("pip", "Python (PyPI)"),
+    ("pub", "Dart / Flutter (pub.dev)"),
+    ("rubygems", "Ruby (RubyGems)"),
+    ("rust", "Rust (crates.io)"),
+    ("swift", "Swift Package Manager"),
+)
+ECOSYSTEM_NAMES: tuple[str, ...] = tuple(name for name, _ in KNOWN_ECOSYSTEMS)
 
 
 @dataclass
@@ -493,10 +516,41 @@ def _menu_loop(cfg: Config) -> None:
             print(f"  error: {exc}")
 
 
+def _print_ecosystems() -> None:
+    """Print the numbered list of GitHub Advisory ecosystems."""
+    print("  Available ecosystems:")
+    width = max(len(name) for name in ECOSYSTEM_NAMES)
+    for index, (name, description) in enumerate(KNOWN_ECOSYSTEMS, start=1):
+        print(f"    {index:>2}) {name:<{width}}  {description}")
+
+
+def _prompt_ecosystem(current: str) -> str | None:
+    """Return a new ecosystem string, or ``None`` if the user kept the current.
+
+    Accepts either the numeric index from the list or the ecosystem name
+    typed directly. Unknown names are accepted with a warning so a future
+    GitHub ecosystem still works without a code change.
+    """
+    _print_ecosystems()
+    raw = input(f"  ecosystem [{current}] (number or name): ").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        idx = int(raw)
+        if 1 <= idx <= len(KNOWN_ECOSYSTEMS):
+            return KNOWN_ECOSYSTEMS[idx - 1][0]
+        print(f"  invalid number: {raw}")
+        return None
+    name = raw.lower()
+    if name not in ECOSYSTEM_NAMES:
+        print(f"  warning: {name!r} is not in the known list; using it anyway")
+    return name
+
+
 def _configure(cfg: Config) -> None:
-    eco = input(f"  ecosystem [{cfg.ecosystem}]: ").strip()
-    if eco:
-        cfg.ecosystem = eco
+    new_eco = _prompt_ecosystem(cfg.ecosystem)
+    if new_eco:
+        cfg.ecosystem = new_eco
     out = input(f"  output dir [{cfg.out_dir}]: ").strip()
     if out:
         cfg.out_dir = Path(out)
@@ -510,18 +564,33 @@ def _build_parser() -> argparse.ArgumentParser:
             "severity, and emit a CSV annotated with the CISA KEV flag."
         ),
     )
-    p.add_argument("--ecosystem", default="pip", help="advisory ecosystem (default: pip)")
+    p.add_argument(
+        "--ecosystem",
+        default="pip",
+        help=(
+            "advisory ecosystem (default: pip). "
+            "Run with --list-ecosystems to see all supported values."
+        ),
+    )
     p.add_argument("--out", type=Path, default=Path("out"), help="output directory")
     p.add_argument(
         "--all",
         action="store_true",
         help="non-interactive: fetch -> zips -> csv, then exit",
     )
+    p.add_argument(
+        "--list-ecosystems",
+        action="store_true",
+        help="print the GitHub Advisory ecosystems VulnAway knows about and exit",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.list_ecosystems:
+        _print_ecosystems()
+        return 0
     cfg = Config(ecosystem=args.ecosystem, out_dir=args.out)
     if args.all:
         _do_fetch(cfg)
