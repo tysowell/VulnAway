@@ -202,10 +202,15 @@ exercised by the test suite:
 | --- | --- |
 | `urllib.request` opens `file://` URLs by default | `_assert_safe_url()` rejects any non-`https://` scheme before every request. |
 | SSRF / token leak via a tampered `Link: rel="next"` header | The same guard pins follow-up URLs to `api.github.com`; the CISA fetch is pinned to `www.cisa.gov`. |
+| SSRF via an HTTP 30x redirect from the expected origin to an attacker-controlled host (or to `file://`) | `_SafeRedirectHandler` re-runs `_assert_safe_url()` on every redirect target, so the allow-list pin holds across all hops, not just the initial URL. |
+| Memory-exhaustion DoS from a hostile or buggy upstream returning a multi-GB body | `_read_bounded()` caps any single HTTP response at `MAX_RESPONSE_BYTES = 32 MiB`; cache files at `MAX_CACHE_BYTES = 256 MiB`. Both refuse to load before parsing. |
+| Runaway pagination: a looping `Link: rel="next"` chain (buggy upstream, MITM) | `fetch_advisories` enforces `MAX_PAGES = 1000` and raises rather than spinning forever. |
+| Local path traversal: `cfg.ecosystem` interpolated into `cache_file` / `csv_file` / `zip_dir` could escape `out_dir` (e.g. a wrapper that accepts user input as ecosystem) | `Config.__post_init__` validates against `^[a-z0-9_-]{1,32}$`; the interactive `_prompt_ecosystem` and the inventory's on-disk discovery both apply the same regex. |
 | Hostile `Retry-After` / `X-RateLimit-Reset` causing an effectively infinite sleep | Capped at `MAX_RETRY_DELAY_SECONDS = 300`. |
 | Zip Slip in downstream extractors via a poisoned `ghsa_id` like `../../etc/passwd` | `_safe_entry_name()` strips path separators and collapses to an allowlist; duplicate names are suffixed. |
 | CSV / spreadsheet formula injection — advisory text starting with `=`, `+`, `-`, `@`, tab, or CR can execute formulas in Excel/Sheets | `_csv_safe()` prefixes any such cell with a single quote (OWASP CSV Injection guidance). |
 | Token logging | The `GITHUB_TOKEN` is read once from the environment, attached only when the URL is on `api.github.com`, and never printed. |
+| Compromised GitHub Action maintainer re-pointing a mutable `@v6` tag | Workflow steps are pinned to commit SHAs (with version comments); Dependabot keeps them current. `actions/checkout` runs with `persist-credentials: false` so the read-only `GITHUB_TOKEN` is not persisted on the runner. |
 
 TLS verification is on by default (CPython verifies certificates via the
 system trust store), and `json.loads` does not execute code, so untrusted

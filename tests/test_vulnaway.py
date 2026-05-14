@@ -6,6 +6,7 @@ import csv
 import json
 import sys
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -206,6 +207,157 @@ class CsvInjectionTests(unittest.TestCase):
         self.assertEqual(vulnaway._csv_safe("hello"), "hello")
         self.assertEqual(vulnaway._csv_safe(""), "")
         self.assertEqual(vulnaway._csv_safe(None), "")
+
+
+class SafeRedirectHandlerTests(unittest.TestCase):
+    """F1: a 30x redirect target must be re-validated against allowed_hosts.
+
+    Without this, ``urlopen`` would silently follow a redirect from
+    api.github.com to evil.example or even file:///etc/passwd, bypassing
+    our initial ``_assert_safe_url`` check.
+    """
+
+    def _make_handler(self):
+        return vulnaway._SafeRedirectHandler((vulnaway.GITHUB_API_HOST,))
+
+    def test_rejects_redirect_to_disallowed_host(self):
+        handler = self._make_handler()
+        req = urllib.request.Request("https://api.github.com/advisories")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                req, None, 302, "Found", {},
+                "https://evil.example.com/advisories",
+            )
+
+    def test_rejects_redirect_to_file_scheme(self):
+        handler = self._make_handler()
+        req = urllib.request.Request("https://api.github.com/advisories")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "file:///etc/passwd"
+            )
+
+    def test_rejects_redirect_to_http_downgrade(self):
+        handler = self._make_handler()
+        req = urllib.request.Request("https://api.github.com/advisories")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                req, None, 302, "Found", {},
+                "http://api.github.com/advisories",
+            )
+
+    def test_accepts_same_host_redirect(self):
+        # A genuine GitHub-internal redirect (e.g., trailing-slash
+        # normalisation) should still go through.
+        handler = self._make_handler()
+        req = urllib.request.Request("https://api.github.com/advisories")
+        # Should not raise; returns a new Request.
+        new_req = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://api.github.com/advisories/",
+        )
+        self.assertIsNotNone(new_req)
+
+
+class BoundedReadTests(unittest.TestCase):
+    """F2: hostile or runaway responses must not OOM the process."""
+
+    def test_under_cap_passes_through(self):
+        import io
+        body = b"x" * 1000
+        result = vulnaway._read_bounded(io.BytesIO(body), 4096)
+        self.assertEqual(result, body)
+
+    def test_exactly_at_cap_passes(self):
+        import io
+        body = b"x" * 4096
+        result = vulnaway._read_bounded(io.BytesIO(body), 4096)
+        self.assertEqual(result, body)
+
+    def test_over_cap_raises(self):
+        import io
+        body = b"x" * 4097
+        with self.assertRaises(RuntimeError) as ctx:
+            vulnaway._read_bounded(io.BytesIO(body), 4096)
+        self.assertIn("exceeded", str(ctx.exception))
+
+    def test_far_over_cap_raises_before_full_read(self):
+        # Simulate a multi-GB hostile body: we should never read the
+        # whole thing into memory. ``_read_bounded`` works in 64 KiB
+        # chunks, so it should give up after the first chunk past the
+        # cap rather than allocating gigabytes.
+        import io
+        body = b"x" * (5 * 1024 * 1024)  # 5 MiB
+        with self.assertRaises(RuntimeError):
+            vulnaway._read_bounded(io.BytesIO(body), 1024)
+
+
+class EcosystemValidationTests(unittest.TestCase):
+    """F3: cfg.ecosystem must never be allowed to contain ``..`` or ``/``."""
+
+    def test_valid_ecosystems_accepted(self):
+        for name in vulnaway.ECOSYSTEM_NAMES:
+            vulnaway.Config(ecosystem=name)  # must not raise
+
+    def test_path_traversal_rejected(self):
+        for bad in (
+            "../etc/passwd",
+            "../../secrets",
+            "pip/../../../etc",
+            "C:\\Windows\\System32",
+            "foo/bar",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                vulnaway.Config(ecosystem=bad)
+
+    def test_special_chars_rejected(self):
+        for bad in ("pip.", ".pip", "pip ", " pip", "pip$", "pip;rm"):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                vulnaway.Config(ecosystem=bad)
+
+    def test_empty_and_too_long_rejected(self):
+        with self.assertRaises(ValueError):
+            vulnaway.Config(ecosystem="")
+        with self.assertRaises(ValueError):
+            vulnaway.Config(ecosystem="a" * 33)
+
+    def test_uppercase_rejected(self):
+        with self.assertRaises(ValueError):
+            vulnaway.Config(ecosystem="PIP")
+
+
+class PaginationCapTests(unittest.TestCase):
+    """F4: fetch_advisories must refuse to chase Link headers forever."""
+
+    def test_max_pages_cap_fires(self):
+        cfg = vulnaway.Config(ecosystem="pip", out_dir=Path("out"))
+
+        # Stub _request to always advertise a next page so fetch_advisories
+        # would loop forever without the cap.
+        next_url = (
+            f"https://{vulnaway.GITHUB_API_HOST}"
+            "/advisories?type=reviewed&ecosystem=pip&per_page=100&page=2"
+        )
+        link_header = f'<{next_url}>; rel="next"'
+        original = vulnaway._request
+
+        def fake_request(url, cfg, *, allowed_hosts, accept):
+            return b"[]", {"link": link_header}
+
+        vulnaway._request = fake_request
+        try:
+            # Lower the cap so the test is fast.
+            original_cap = vulnaway.MAX_PAGES
+            vulnaway.MAX_PAGES = 5
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    list(vulnaway.fetch_advisories(cfg))
+                self.assertIn("beyond", str(ctx.exception))
+                self.assertIn("5 pages", str(ctx.exception))
+            finally:
+                vulnaway.MAX_PAGES = original_cap
+        finally:
+            vulnaway._request = original
 
 
 class ConfigZipDirTests(unittest.TestCase):

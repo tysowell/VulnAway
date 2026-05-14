@@ -28,6 +28,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -66,6 +67,30 @@ USER_AGENT = "VulnAway/1.0 (+https://github.com/)"
 # Hard cap on any server-supplied retry delay so a hostile or malformed
 # Retry-After / X-RateLimit-Reset cannot stall the script indefinitely.
 MAX_RETRY_DELAY_SECONDS = 300.0
+
+# Hard cap on any single HTTP response body we will load into memory.
+# GitHub's `per_page=100` pages cap out near ~1 MB; CISA KEV is ~2 MB.
+# 32 MiB gives ~16x headroom over today's traffic but stops a hostile
+# multi-GB body from OOMing the process before we ever parse it.
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+# Hard cap on the size of the on-disk advisory cache before we will load
+# it. The whole pip corpus today is ~25 MB; 256 MiB is ~10x headroom and
+# stops a poisoned cache file from being silently swallowed.
+MAX_CACHE_BYTES = 256 * 1024 * 1024
+
+# Hard cap on how many ``Link: rel="next"`` follow-ups fetch_advisories
+# will chase before giving up. At 100 advisories/page this is 100 000
+# advisories, far above any ecosystem in 2026, but bounds a runaway loop
+# from a misbehaving upstream.
+MAX_PAGES = 1000
+
+# Validates anything we are about to interpolate into a file path. The
+# GitHub ecosystem slugs all match this pattern already; we still apply
+# it defensively so that a future code path passing user input as the
+# ecosystem (e.g. a web wrapper) cannot use ``../etc/passwd`` to escape
+# ``out_dir`` via Config.cache_file / csv_file / zip_dir.
+_ECOSYSTEM_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 # GHSA IDs are "GHSA-xxxx-xxxx-xxxx". Anything else gets sanitised before
 # being used as a file name to prevent Zip Slip in downstream extractors.
@@ -117,6 +142,18 @@ class Config:
     request_timeout: float = 30.0
     max_retries: int = 5
 
+    def __post_init__(self) -> None:
+        # Reject any ecosystem string that could escape ``out_dir`` when
+        # it is later interpolated into cache_file / csv_file / zip_dir,
+        # or that could ride along into an Accept/URL header.
+        if not isinstance(self.ecosystem, str) or not _ECOSYSTEM_RE.fullmatch(
+            self.ecosystem
+        ):
+            raise ValueError(
+                f"invalid ecosystem {self.ecosystem!r}: "
+                "must match ^[a-z0-9_-]{1,32}$"
+            )
+
     @property
     def cache_file(self) -> Path:
         return self.out_dir / f"advisories_{self.ecosystem}.json"
@@ -144,8 +181,8 @@ def _assert_safe_url(url: str, allowed_hosts: tuple[str, ...]) -> None:
     Defends against:
       * ``file://`` URLs (urllib.request opens them by default),
       * plaintext ``http://`` downgrades,
-      * SSRF / token leakage if a ``Link: rel="next"`` header points to a
-        non-GitHub host.
+      * SSRF / token leakage if a ``Link: rel="next"`` header or an
+        HTTP redirect points to a non-GitHub host.
     """
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
@@ -154,6 +191,66 @@ def _assert_safe_url(url: str, allowed_hosts: tuple[str, ...]) -> None:
         raise ValueError(
             f"refusing URL on unexpected host {parsed.hostname!r}: {url!r}"
         )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTPRedirectHandler that re-runs ``_assert_safe_url`` on the target.
+
+    Without this, ``urlopen`` would silently follow a 301/302 from
+    api.github.com to evil.example -- or even ``file:///etc/passwd`` --
+    bypassing our initial allow-list check. Pinning every redirect hop
+    closes the SSRF/exfil path even if upstream is compromised.
+    """
+
+    def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
+        self._allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _assert_safe_url(newurl, self._allowed_hosts)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_bounded(resp: Any, limit: int) -> bytes:
+    """Read the response body, refusing to load more than ``limit`` bytes.
+
+    Defends against a hostile or buggy upstream that returns a multi-GB
+    body, which would otherwise OOM the process inside ``resp.read()``.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        # Always request one byte past the remaining cap so a body that
+        # is exactly ``limit`` bytes is accepted but ``limit + 1`` is not.
+        remaining = limit - total + 1
+        if remaining <= 0:
+            raise RuntimeError(
+                f"response body exceeded {limit} bytes; refusing to load"
+            )
+        chunk = resp.read(min(65536, remaining))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            raise RuntimeError(
+                f"response body exceeded {limit} bytes; refusing to load"
+            )
+
+
+def _safe_read_text(path: Path, limit: int) -> str:
+    """Read a UTF-8 text file but refuse if it exceeds ``limit`` bytes.
+
+    The on-disk cache is trusted-because-we-wrote-it, but a poisoned or
+    accidentally-replaced cache file should fail closed rather than be
+    fed straight into ``json.loads``.
+    """
+    size = path.stat().st_size
+    if size > limit:
+        raise RuntimeError(
+            f"{path} is {size} bytes, exceeds {limit} byte cap; "
+            "refusing to load. Re-run option 1 to rebuild the cache."
+        )
+    return path.read_text(encoding="utf-8")
 
 
 def _request(
@@ -165,8 +262,10 @@ def _request(
 ) -> tuple[bytes, dict[str, str]]:
     """Perform a GET with retry/backoff. Returns (body, headers).
 
-    ``allowed_hosts`` is enforced before each request, so even a redirect or
-    a tampered ``Link`` header cannot pull us off the expected origin.
+    ``allowed_hosts`` is enforced before *every* hop -- the initial URL,
+    each ``Link: rel="next"`` continuation, and each HTTP redirect target
+    -- so a tampered header, redirect, or compromised upstream cannot
+    pull us off the expected origin.
     """
     _assert_safe_url(url, allowed_hosts)
 
@@ -177,11 +276,15 @@ def _request(
         headers["X-GitHub-Api-Version"] = "2022-11-28"
 
     req = urllib.request.Request(url, headers=headers)
+    # Per-call opener so the allow-list captured in the redirect handler
+    # always matches the allow-list checked for this URL.
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts))
     delay = 1.0
     for attempt in range(1, cfg.max_retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=cfg.request_timeout) as resp:
-                return resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+            with opener.open(req, timeout=cfg.request_timeout) as resp:
+                body = _read_bounded(resp, MAX_RESPONSE_BYTES)
+                return body, {k.lower(): v for k, v in resp.headers.items()}
         except urllib.error.HTTPError as e:
             # Respect rate limiting: GitHub returns 403/429 with Retry-After
             # or X-RateLimit-Reset (epoch seconds).
@@ -252,7 +355,16 @@ def fetch_advisories(cfg: Config, *, progress: bool = False) -> Iterator[dict[st
     }
     url: str | None = f"{GITHUB_API}?{urllib.parse.urlencode(params)}"
     fetched = 0
+    pages = 0
     while url:
+        # Defense in depth: bound the Link-chasing loop so a misbehaving
+        # upstream cannot keep us paginating forever.
+        if pages >= MAX_PAGES:
+            raise RuntimeError(
+                f"refusing to fetch beyond {MAX_PAGES} pages from "
+                f"{GITHUB_API}; possible looping Link header"
+            )
+        pages += 1
         body, headers = _request(
             url,
             cfg,
@@ -285,7 +397,7 @@ def load_cached_advisories(cfg: Config) -> list[dict[str, Any]]:
             "sessions, so once it exists you can re-run options 2 and 3 "
             "anytime without re-downloading."
         )
-    return json.loads(cfg.cache_file.read_text(encoding="utf-8"))
+    return json.loads(_safe_read_text(cfg.cache_file, MAX_CACHE_BYTES))
 
 
 # --------------------------------------------------------------------------- #
@@ -510,9 +622,12 @@ def inventory_for_ecosystem(ecosystem: str, out_dir: Path) -> EcosystemStatus:
         try:
             cache_mtime = cfg.cache_file.stat().st_mtime
             # Parsing the cache here is the same cost as _cache_status();
-            # it's fine for a menu redraw on multi-MB files.
-            cache_count = len(json.loads(cfg.cache_file.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            # it's fine for a menu redraw on multi-MB files. ``RuntimeError``
+            # covers the size-cap refusal from ``_safe_read_text``.
+            cache_count = len(
+                json.loads(_safe_read_text(cfg.cache_file, MAX_CACHE_BYTES))
+            )
+        except (OSError, ValueError, RuntimeError):
             cache_count = None
 
     csv_exists = cfg.csv_file.exists()
@@ -567,7 +682,12 @@ def inventory_all(out_dir: Path) -> list[EcosystemStatus]:
             for d in zips_root.iterdir():
                 if d.is_dir():
                     discovered.add(d.name)
-    extras = sorted(discovered - set(known))
+    # Defensive: a stray file on disk with a name like ``advisories_..json``
+    # would pass discovery but fail Config's validator. Filter those out
+    # here so a single weird file doesn't blow up the whole inventory.
+    extras = sorted(
+        e for e in (discovered - set(known)) if _ECOSYSTEM_RE.fullmatch(e)
+    )
     ordered = known + extras
     statuses = [inventory_for_ecosystem(eco, out_dir) for eco in ordered]
     return [s for s in statuses if s.has_any]
@@ -626,12 +746,12 @@ def _cache_status(cfg: Config) -> str:
         mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime))
         # Counting requires a parse; the cache is a JSON array of objects.
         # On a multi-MB file this is ~tens of ms -- fine for a menu redraw.
-        count = len(json.loads(path.read_text(encoding="utf-8")))
+        count = len(json.loads(_safe_read_text(path, MAX_CACHE_BYTES)))
         return (
             f"cache: {path.resolve()} "
             f"({count} advisories, {size_mb:.1f} MB, fetched {mtime})"
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return f"cache: {path} EXISTS BUT UNREADABLE ({exc}) -- re-run option 1"
 
 
@@ -842,6 +962,12 @@ def _prompt_ecosystem(current: str) -> str | None:
         print(f"  invalid number: {raw}")
         return None
     name = raw.lower()
+    if not _ECOSYSTEM_RE.fullmatch(name):
+        print(
+            f"  invalid: {raw!r} must match ^[a-z0-9_-]{{1,32}}$ "
+            "(blocks path-traversal in cache/zip filenames)"
+        )
+        return None
     if name not in ECOSYSTEM_NAMES:
         print(f"  warning: {name!r} is not in the known list; using it anyway")
     return name
@@ -891,7 +1017,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_ecosystems:
         _print_ecosystems()
         return 0
-    cfg = Config(ecosystem=args.ecosystem, out_dir=args.out)
+    try:
+        cfg = Config(ecosystem=args.ecosystem, out_dir=args.out)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.all:
         _do_fetch(cfg)
         _do_zips(cfg)

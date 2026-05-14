@@ -1,0 +1,55 @@
+name: codeql
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly scan so we catch new query rules / new fixers added to
+    # CodeQL even when no code has changed. UTC; an off-hours slot.
+    - cron: "23 4 * * 2"
+
+# Least privilege: read repo + write security-events for SARIF upload.
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      # Required by github/codeql-action/analyze to upload SARIF results.
+      security-events: write
+      # Required to read workflow run metadata.
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # VulnAway is Python-only; the workflow YAML and any future
+        # JS/TS would also be picked up if added later -- just append.
+        language: ["python"]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@7fd177fa680c9881b53cdab4d346d32574c9f7f4  # v3 (codeql-bundle-v2.25.4)
+        with:
+          languages: ${{ matrix.language }}
+          # security-and-quality enables a broader set of queries than
+          # the default security-extended; for a stdlib-only project
+          # the extra noise is worth it for the depth.
+          queries: security-and-quality
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@7fd177fa680c9881b53cdab4d346d32574c9f7f4  # v3 (codeql-bundle-v2.25.4)
+        with:
+          category: "/language:${{ matrix.language }}"
