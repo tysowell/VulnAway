@@ -273,7 +273,10 @@ def save_cached_advisories(advisories: Iterable[dict[str, Any]], cfg: Config) ->
 def load_cached_advisories(cfg: Config) -> list[dict[str, Any]]:
     if not cfg.cache_file.exists():
         raise FileNotFoundError(
-            f"No cached advisories at {cfg.cache_file}. Run the fetch step first."
+            f"No cached advisories at {cfg.cache_file.resolve()}. "
+            "Run option 1 (Fetch) first -- the cache survives across "
+            "sessions, so once it exists you can re-run options 2 and 3 "
+            "anytime without re-downloading."
         )
     return json.loads(cfg.cache_file.read_text(encoding="utf-8"))
 
@@ -487,6 +490,30 @@ def _do_csv(cfg: Config) -> Path:
     return path
 
 
+def _cache_status(cfg: Config) -> str:
+    """Short human-readable summary of the on-disk advisory cache.
+
+    Surfaced in the menu so a user re-entering the script can see at a
+    glance whether the prior fetch is still loadable for steps 2 and 3.
+    """
+    path = cfg.cache_file
+    if not path.exists():
+        return f"cache: (none) -- run option 1 to populate {path}"
+    try:
+        stat = path.stat()
+        size_mb = stat.st_size / (1024 * 1024)
+        mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime))
+        # Counting requires a parse; the cache is a JSON array of objects.
+        # On a multi-MB file this is ~tens of ms -- fine for a menu redraw.
+        count = len(json.loads(path.read_text(encoding="utf-8")))
+        return (
+            f"cache: {path.resolve()} "
+            f"({count} advisories, {size_mb:.1f} MB, fetched {mtime})"
+        )
+    except (OSError, ValueError) as exc:
+        return f"cache: {path} EXISTS BUT UNREADABLE ({exc}) -- re-run option 1"
+
+
 def _menu_loop(cfg: Config) -> None:
     actions = {
         "1": ("Fetch advisories (download + cache)", lambda: _do_fetch(cfg)),
@@ -499,6 +526,7 @@ def _menu_loop(cfg: Config) -> None:
     while True:
         print()
         print(f"VulnAway  [ecosystem={cfg.ecosystem}  out={cfg.out_dir}]")
+        print(f"  {_cache_status(cfg)}")
         for key, (label, _) in actions.items():
             print(f"  {key}) {label}")
         choice = input("Choose: ").strip()

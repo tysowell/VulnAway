@@ -76,7 +76,22 @@ VulnAway  [ecosystem=pip  out=out]
 ```
 
 Step 1 caches the raw advisories to disk so steps 2 and 3 can be re-run
-without paying the network cost again.
+without paying the network cost again. **The cache survives across
+sessions** — quit, come back later, and the menu header will show the
+absolute path of the cache plus the advisory count, so you can pick up
+where you left off:
+
+```
+VulnAway  [ecosystem=pip  out=out]
+  cache: /home/you/proj/out/advisories_pip.json (5234 advisories, 8.2 MB, fetched 2026-05-13 17:14)
+  1) Fetch advisories (download + cache)
+  ...
+```
+
+If the cache isn't found across sessions, the most common cause is
+launching `vulnaway.py` from a different working directory than last
+time (the default `--out out` is relative). Pass an absolute path
+(`--out C:\path\to\vulnaway_out`) to pin it.
 
 ## CSV schema
 
