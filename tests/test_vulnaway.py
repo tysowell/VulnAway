@@ -208,6 +208,98 @@ class CsvInjectionTests(unittest.TestCase):
         self.assertEqual(vulnaway._csv_safe(None), "")
 
 
+class ConfigZipDirTests(unittest.TestCase):
+    def test_zip_dir_is_per_ecosystem(self):
+        # Per-ecosystem segmentation is what makes the Inventory view
+        # meaningful for ZIPs; without it, building zips for "pip" then
+        # "npm" silently overwrote the earlier set in the same folder.
+        pip = vulnaway.Config(ecosystem="pip", out_dir=Path("out"))
+        npm = vulnaway.Config(ecosystem="npm", out_dir=Path("out"))
+        self.assertNotEqual(pip.zip_dir, npm.zip_dir)
+        self.assertEqual(pip.zip_dir, Path("out") / "zips" / "pip")
+        self.assertEqual(npm.zip_dir, Path("out") / "zips" / "npm")
+
+
+class InventoryTests(unittest.TestCase):
+    def test_empty_out_dir_reports_nothing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(vulnaway.inventory_all(Path(td)), [])
+
+    def test_missing_out_dir_reports_nothing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            # Pass a path that doesn't exist -- function must not crash.
+            self.assertEqual(
+                vulnaway.inventory_all(Path(td) / "does-not-exist"), []
+            )
+
+    def test_detects_fetch_csv_and_zips(self):
+        import tempfile
+
+        advisories = load_fixture("advisories_sample.json")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            cfg = vulnaway.Config(ecosystem="pip", out_dir=out_dir)
+
+            # 1) Write a fetch cache
+            vulnaway.save_cached_advisories(advisories, cfg)
+            # 2) Write a CSV
+            vulnaway.write_csv(advisories, set(), cfg.csv_file)
+            # 3) Write per-ecosystem ZIPs
+            buckets = vulnaway.bucket_by_severity(advisories)
+            vulnaway.write_zips(buckets, cfg.zip_dir)
+
+            statuses = vulnaway.inventory_all(out_dir)
+
+        # Only one ecosystem has artifacts; it must be "pip".
+        self.assertEqual(len(statuses), 1)
+        s = statuses[0]
+        self.assertEqual(s.ecosystem, "pip")
+        self.assertTrue(s.cache_exists)
+        self.assertEqual(s.cache_count, len(advisories))
+        self.assertTrue(s.csv_exists)
+        # All four spec buckets present (even empty ones still get a zip).
+        self.assertEqual(
+            set(s.zip_buckets_present), set(vulnaway.SEVERITY_BUCKETS)
+        )
+        self.assertTrue(s.has_all)
+
+    def test_unknown_ecosystem_is_discovered(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # Simulate a future GitHub ecosystem the curated list doesn't know.
+            cfg = vulnaway.Config(ecosystem="cargoplus", out_dir=out_dir)
+            vulnaway.save_cached_advisories([], cfg)
+            statuses = vulnaway.inventory_all(out_dir)
+
+        self.assertEqual([s.ecosystem for s in statuses], ["cargoplus"])
+        self.assertTrue(statuses[0].cache_exists)
+        self.assertFalse(statuses[0].csv_exists)
+        self.assertEqual(statuses[0].zip_buckets_present, ())
+
+    def test_corrupt_cache_does_not_crash(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            cfg = vulnaway.Config(ecosystem="pip", out_dir=out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cfg.cache_file.write_text("{ not valid json", encoding="utf-8")
+
+            statuses = vulnaway.inventory_all(out_dir)
+
+        self.assertEqual(len(statuses), 1)
+        # File is on disk so cache_exists must be true...
+        self.assertTrue(statuses[0].cache_exists)
+        # ...but count is unknown rather than raising.
+        self.assertIsNone(statuses[0].cache_count)
+
+
 class PackageSummaryTests(unittest.TestCase):
     def test_joins_packages(self):
         advisory = {

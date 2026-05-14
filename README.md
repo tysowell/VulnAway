@@ -43,10 +43,11 @@ out/
   advisories_pip.json     # cached raw payload (re-run ZIP/CSV without re-fetching)
   advisories_pip.csv      # CSV summary with the KEV column
   zips/
-    low.zip
-    moderate.zip
-    high.zip
-    critical.zip
+    pip/                  # per-ecosystem so switching ecosystems never clobbers
+      low.zip
+      moderate.zip
+      high.zip
+      critical.zip
 ```
 
 ### CLI flags
@@ -71,8 +72,9 @@ VulnAway  [ecosystem=pip  out=out]
   2) Build severity ZIPs (low/moderate/high/critical)
   3) Build CSV summary with CISA KEV flag
   4) Run all (fetch -> ZIPs -> CSV)
-  5) Configure (ecosystem / output dir)
-  6) Quit
+  5) Inventory: which ecosystems are done?
+  6) Configure (ecosystem / output dir)
+  7) Quit
 ```
 
 Step 1 caches the raw advisories to disk so steps 2 and 3 can be re-run
@@ -92,6 +94,38 @@ If the cache isn't found across sessions, the most common cause is
 launching `vulnaway.py` from a different working directory than last
 time (the default `--out out` is relative). Pass an absolute path
 (`--out C:\path\to\vulnaway_out`) to pin it.
+
+#### Don't repeat yourself
+
+Two safety nets keep you from accidentally redoing work after a long
+break (or after switching machines):
+
+* **Option 5 — Inventory.** Tabulates every ecosystem with on-disk
+  artifacts under `--out`, showing whether the fetch, the CSV, and the
+  ZIPs are present (and when they were last built). Use it before you
+  start to see what's already done:
+
+  ```
+  Inventory of /home/you/proj/out:
+    ecosystem  fetch                    csv                       zips
+    ---------  -----------------------  ------------------------  -----------------------
+    npm        8123 (2026-05-12 09:11)  yes (2026-05-12 09:14)    -
+    pip        5234 (2026-05-13 17:14)  yes (2026-05-13 17:16)    4/4 (2026-05-13 17:15)
+  ```
+
+* **Redo confirmations.** Options 1, 2, 3, and 4 detect when an artifact
+  for the current ecosystem already exists and ask before overwriting:
+
+  ```
+  Choose: 1
+  You already have a fetched cache for 'pip' (5234 advisories,
+  last fetched 2026-05-13 17:14). Re-fetch and overwrite? [y/N]:
+    skipped (existing cache preserved)
+  ```
+
+  The default is **no** so mashing Enter never clobbers prior work. The
+  non-interactive `--all` CLI flag intentionally **skips** these prompts
+  so scripted/CI use is unchanged.
 
 ## CSV schema
 
@@ -118,7 +152,7 @@ flowchart LR
     F --> C[("out/advisories_*.json<br/>cache")]
     C --> B["bucket_by_severity()"]
     B --> Z["write_zips()"]
-    Z --> ZIPS["out/zips/{low,moderate,high,critical}.zip"]
+    Z --> ZIPS["out/zips/&lt;ecosystem&gt;/{low,moderate,high,critical}.zip"]
     CISA["CISA KEV JSON feed"] --> K["fetch_kev_cves()"]
     K --> CSV["write_csv()"]
     C --> CSV

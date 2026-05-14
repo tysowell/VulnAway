@@ -42,6 +42,7 @@ __all__ = [
     "Config",
     "KNOWN_ECOSYSTEMS",
     "ECOSYSTEM_NAMES",
+    "EcosystemStatus",
     "fetch_advisories",
     "fetch_kev_cves",
     "bucket_by_severity",
@@ -49,6 +50,8 @@ __all__ = [
     "write_csv",
     "load_cached_advisories",
     "save_cached_advisories",
+    "inventory_for_ecosystem",
+    "inventory_all",
 ]
 
 GITHUB_API = "https://api.github.com/advisories"
@@ -124,7 +127,11 @@ class Config:
 
     @property
     def zip_dir(self) -> Path:
-        return self.out_dir / "zips"
+        # Per-ecosystem subfolder so building ZIPs for "pip" then "npm" does
+        # not silently overwrite the earlier ecosystem's archives. This is
+        # also what makes the Inventory view (menu option 5) able to report
+        # "which ecosystems have ZIPs" meaningfully.
+        return self.out_dir / "zips" / self.ecosystem
 
 
 # --------------------------------------------------------------------------- #
@@ -453,6 +460,120 @@ def write_csv(
 
 
 # --------------------------------------------------------------------------- #
+# Inventory: which ecosystems already have artifacts on disk
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class EcosystemStatus:
+    """Snapshot of which pipeline outputs exist for one ecosystem.
+
+    All counts/timestamps are best-effort: a present but unparseable cache
+    file still reports ``cache_exists=True`` with ``cache_count=None`` so
+    the caller can surface "exists but broken -- re-run fetch".
+    """
+
+    ecosystem: str
+    cache_path: Path
+    cache_exists: bool
+    cache_count: int | None
+    cache_mtime: float | None
+    csv_path: Path
+    csv_exists: bool
+    csv_mtime: float | None
+    zip_dir: Path
+    zip_buckets_present: tuple[str, ...]
+    zip_mtime: float | None
+
+    @property
+    def has_any(self) -> bool:
+        return self.cache_exists or self.csv_exists or bool(self.zip_buckets_present)
+
+    @property
+    def has_all(self) -> bool:
+        # "all four buckets present" is the right check; an empty bucket is
+        # still a valid zip per write_zips() so its file should exist.
+        return (
+            self.cache_exists
+            and self.csv_exists
+            and len(self.zip_buckets_present) == len(SEVERITY_BUCKETS)
+        )
+
+
+def inventory_for_ecosystem(ecosystem: str, out_dir: Path) -> EcosystemStatus:
+    """Report which artifacts already exist for ``ecosystem`` under ``out_dir``."""
+    cfg = Config(ecosystem=ecosystem, out_dir=out_dir)
+
+    cache_exists = cfg.cache_file.exists()
+    cache_count: int | None = None
+    cache_mtime: float | None = None
+    if cache_exists:
+        try:
+            cache_mtime = cfg.cache_file.stat().st_mtime
+            # Parsing the cache here is the same cost as _cache_status();
+            # it's fine for a menu redraw on multi-MB files.
+            cache_count = len(json.loads(cfg.cache_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            cache_count = None
+
+    csv_exists = cfg.csv_file.exists()
+    csv_mtime = cfg.csv_file.stat().st_mtime if csv_exists else None
+
+    present: list[str] = []
+    zip_mtime: float | None = None
+    for bucket in SEVERITY_BUCKETS:
+        zp = cfg.zip_dir / f"{bucket}.zip"
+        if zp.exists():
+            present.append(bucket)
+            mt = zp.stat().st_mtime
+            if zip_mtime is None or mt > zip_mtime:
+                zip_mtime = mt
+
+    return EcosystemStatus(
+        ecosystem=ecosystem,
+        cache_path=cfg.cache_file,
+        cache_exists=cache_exists,
+        cache_count=cache_count,
+        cache_mtime=cache_mtime,
+        csv_path=cfg.csv_file,
+        csv_exists=csv_exists,
+        csv_mtime=csv_mtime,
+        zip_dir=cfg.zip_dir,
+        zip_buckets_present=tuple(present),
+        zip_mtime=zip_mtime,
+    )
+
+
+def inventory_all(out_dir: Path) -> list[EcosystemStatus]:
+    """Inventory every ecosystem with on-disk artifacts under ``out_dir``.
+
+    Iterates the curated ``KNOWN_ECOSYSTEMS`` list first (stable order),
+    then any extra ecosystem names discovered on disk -- so a future
+    GitHub ecosystem that the code doesn't know about still shows up.
+    Only ecosystems with at least one artifact are returned; the menu's
+    "no completed work found" path is the caller's responsibility.
+    """
+    known = list(ECOSYSTEM_NAMES)
+    discovered: set[str] = set()
+    if out_dir.exists():
+        # advisories_<eco>.json -> fetch artifact for <eco>
+        for f in out_dir.glob("advisories_*.json"):
+            stem = f.stem  # e.g. "advisories_pip"
+            prefix = "advisories_"
+            if stem.startswith(prefix):
+                discovered.add(stem[len(prefix):])
+        # zips/<eco>/*.zip -> zip artifact for <eco>
+        zips_root = out_dir / "zips"
+        if zips_root.is_dir():
+            for d in zips_root.iterdir():
+                if d.is_dir():
+                    discovered.add(d.name)
+    extras = sorted(discovered - set(known))
+    ordered = known + extras
+    statuses = [inventory_for_ecosystem(eco, out_dir) for eco in ordered]
+    return [s for s in statuses if s.has_any]
+
+
+# --------------------------------------------------------------------------- #
 # CLI / menu
 # --------------------------------------------------------------------------- #
 
@@ -514,14 +635,152 @@ def _cache_status(cfg: Config) -> str:
         return f"cache: {path} EXISTS BUT UNREADABLE ({exc}) -- re-run option 1"
 
 
+def _fmt_mtime(mtime: float | None) -> str:
+    if mtime is None:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+
+
+def _print_inventory(cfg: Config) -> None:
+    """Tabulate which ecosystems have on-disk artifacts under ``cfg.out_dir``.
+
+    Surfaced as a menu option so a user re-entering the script can see at
+    a glance which steps they've already taken and skip redoing them.
+    """
+    statuses = inventory_all(cfg.out_dir)
+    out_resolved = cfg.out_dir.resolve()
+    print(f"Inventory of {out_resolved}:")
+    if not statuses:
+        print("  (no completed work found -- nothing fetched, no CSVs, no ZIPs)")
+        return
+
+    # Compact, fixed-width columns so the output stays readable in 80 cols.
+    header = ("ecosystem", "fetch", "csv", "zips")
+    rows: list[tuple[str, str, str, str]] = []
+    for s in statuses:
+        if s.cache_exists:
+            count = s.cache_count if s.cache_count is not None else "?"
+            fetch_cell = f"{count} ({_fmt_mtime(s.cache_mtime)})"
+        else:
+            fetch_cell = "-"
+        csv_cell = f"yes ({_fmt_mtime(s.csv_mtime)})" if s.csv_exists else "-"
+        if s.zip_buckets_present:
+            n = len(s.zip_buckets_present)
+            total = len(SEVERITY_BUCKETS)
+            zip_cell = f"{n}/{total} ({_fmt_mtime(s.zip_mtime)})"
+        else:
+            zip_cell = "-"
+        rows.append((s.ecosystem, fetch_cell, csv_cell, zip_cell))
+
+    widths = [
+        max(len(header[i]), max(len(r[i]) for r in rows)) for i in range(len(header))
+    ]
+    fmt = "  " + "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*header))
+    print("  " + "  ".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt.format(*r))
+    print()
+    print(
+        f"  Current ecosystem is '{cfg.ecosystem}'. "
+        "Use option 6 to switch."
+    )
+
+
+def _confirm(prompt: str, *, default: bool = False) -> bool:
+    """Y/N prompt. Returns ``default`` on empty input or EOF (piped stdin).
+
+    Intentionally defaults to "no" for all our redo-confirmations so a
+    user mashing Enter cannot accidentally clobber prior work.
+    """
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    try:
+        raw = input(prompt + suffix).strip().lower()
+    except EOFError:
+        return default
+    if not raw:
+        return default
+    return raw in ("y", "yes")
+
+
+def _guarded_fetch(cfg: Config) -> None:
+    """Run _do_fetch, but ask first if a cached fetch already exists."""
+    status = inventory_for_ecosystem(cfg.ecosystem, cfg.out_dir)
+    if status.cache_exists:
+        count = status.cache_count if status.cache_count is not None else "?"
+        msg = (
+            f"You already have a fetched cache for '{cfg.ecosystem}' "
+            f"({count} advisories, last fetched {_fmt_mtime(status.cache_mtime)}). "
+            "Re-fetch and overwrite?"
+        )
+        if not _confirm(msg):
+            print("  skipped (existing cache preserved)")
+            return
+    _do_fetch(cfg)
+
+
+def _guarded_zips(cfg: Config) -> None:
+    """Run _do_zips, but ask first if ZIPs already exist for this ecosystem."""
+    status = inventory_for_ecosystem(cfg.ecosystem, cfg.out_dir)
+    if status.zip_buckets_present:
+        msg = (
+            f"You already have ZIPs for '{cfg.ecosystem}' "
+            f"({len(status.zip_buckets_present)}/{len(SEVERITY_BUCKETS)} buckets "
+            f"in {status.zip_dir}, last built {_fmt_mtime(status.zip_mtime)}). "
+            "Rebuild and overwrite?"
+        )
+        if not _confirm(msg):
+            print("  skipped (existing ZIPs preserved)")
+            return
+    _do_zips(cfg)
+
+
+def _guarded_csv(cfg: Config) -> None:
+    """Run _do_csv, but ask first if a CSV already exists for this ecosystem."""
+    status = inventory_for_ecosystem(cfg.ecosystem, cfg.out_dir)
+    if status.csv_exists:
+        msg = (
+            f"You already have a CSV for '{cfg.ecosystem}' at {status.csv_path} "
+            f"(last built {_fmt_mtime(status.csv_mtime)}). Rebuild and overwrite?"
+        )
+        if not _confirm(msg):
+            print("  skipped (existing CSV preserved)")
+            return
+    _do_csv(cfg)
+
+
+def _guarded_run_all(cfg: Config) -> None:
+    """Run all three stages with a single up-front confirmation if any exist."""
+    status = inventory_for_ecosystem(cfg.ecosystem, cfg.out_dir)
+    existing: list[str] = []
+    if status.cache_exists:
+        existing.append("fetch")
+    if status.zip_buckets_present:
+        existing.append("zips")
+    if status.csv_exists:
+        existing.append("csv")
+    if existing:
+        msg = (
+            f"Run-all will overwrite existing artifacts for '{cfg.ecosystem}' "
+            f"({', '.join(existing)} already present). Continue?"
+        )
+        if not _confirm(msg):
+            print("  cancelled")
+            return
+    _do_fetch(cfg)
+    _do_zips(cfg)
+    _do_csv(cfg)
+
+
 def _menu_loop(cfg: Config) -> None:
     actions = {
-        "1": ("Fetch advisories (download + cache)", lambda: _do_fetch(cfg)),
-        "2": ("Build severity ZIPs (low/moderate/high/critical)", lambda: _do_zips(cfg)),
-        "3": ("Build CSV summary with CISA KEV flag", lambda: _do_csv(cfg)),
-        "4": ("Run all (fetch -> ZIPs -> CSV)", lambda: (_do_fetch(cfg), _do_zips(cfg), _do_csv(cfg))),
-        "5": ("Configure (ecosystem / output dir)", lambda: _configure(cfg)),
-        "6": ("Quit", None),
+        "1": ("Fetch advisories (download + cache)", lambda: _guarded_fetch(cfg)),
+        "2": ("Build severity ZIPs (low/moderate/high/critical)", lambda: _guarded_zips(cfg)),
+        "3": ("Build CSV summary with CISA KEV flag", lambda: _guarded_csv(cfg)),
+        "4": ("Run all (fetch -> ZIPs -> CSV)", lambda: _guarded_run_all(cfg)),
+        "5": ("Inventory: which ecosystems are done?", lambda: _print_inventory(cfg)),
+        "6": ("Configure (ecosystem / output dir)", lambda: _configure(cfg)),
+        "7": ("Quit", None),
     }
     while True:
         print()
@@ -530,7 +789,7 @@ def _menu_loop(cfg: Config) -> None:
         for key, (label, _) in actions.items():
             print(f"  {key}) {label}")
         choice = input("Choose: ").strip()
-        if choice == "6":
+        if choice == "7":
             return
         action = actions.get(choice)
         if not action:
