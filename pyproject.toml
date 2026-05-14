@@ -1,0 +1,59 @@
+# Modern Python packaging metadata (PEP 621). Keeps VulnAway runnable
+# as a plain script (`python vulnaway.py`) while also making it
+# installable with `pip install .`, which exposes a `vulnaway` console
+# script via the entry point below.
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vulnaway"
+version = "0.2.0"
+description = "Lightweight GitHub Advisory Database downloader with CISA KEV correlation."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Tyson Sowell", email = "ty.sowell@gmail.com" },
+]
+requires-python = ">=3.10"
+keywords = [
+    "security",
+    "vulnerabilities",
+    "github-advisories",
+    "cve",
+    "kev",
+    "cisa",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: System :: Software Distribution",
+]
+# Intentionally empty: VulnAway is stdlib-only by design.
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/tysowell/VulnAway"
+Issues = "https://github.com/tysowell/VulnAway/issues"
+Security = "https://github.com/tysowell/VulnAway/security/policy"
+
+[project.scripts]
+# Lets users run `vulnaway` after `pip install .`, without having to
+# remember the path to the script. `python vulnaway.py` still works.
+vulnaway = "vulnaway:main"
+
+[tool.setuptools]
+# Single-file layout: explicitly list the module so setuptools doesn't
+# try to auto-discover a package directory (there isn't one).
+py-modules = ["vulnaway"]

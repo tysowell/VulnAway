@@ -1,5 +1,9 @@
 # VulnAway
 
+[![tests](https://github.com/tysowell/VulnAway/actions/workflows/tests.yml/badge.svg)](https://github.com/tysowell/VulnAway/actions/workflows/tests.yml)
+[![python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](#requirements)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 > Lightweight downloader for the GitHub Advisory Database that groups the
 > advisories by severity into ZIP archives and emits a CSV summary
 > flagged against the CISA Known Exploited Vulnerabilities (KEV) catalog.
@@ -35,6 +39,19 @@ python vulnaway.py --all
 # Or use the menu:
 python vulnaway.py
 ```
+
+Prefer installing it like a regular tool? `pyproject.toml` exposes a
+`vulnaway` console script, so:
+
+```bash
+pip install .
+vulnaway --all
+vulnaway              # menu
+```
+
+Both flows do the same thing; the script form is just convenient when
+you don't want to remember the path to `vulnaway.py`. There are still
+no runtime dependencies — `pip install` only writes the entry point.
 
 Outputs land in `./out/` by default:
 
@@ -193,6 +210,10 @@ exercised by the test suite:
 TLS verification is on by default (CPython verifies certificates via the
 system trust store), and `json.loads` does not execute code, so untrusted
 payloads cannot achieve RCE on parse.
+
+If you find something not covered by the table above, please follow the
+private-disclosure process in [`SECURITY.md`](SECURITY.md) rather than
+opening a public issue.
 
 ## Embedding in a larger project
 

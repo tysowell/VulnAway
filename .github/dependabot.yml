@@ -1,0 +1,27 @@
+# Dependabot configuration.
+#
+# VulnAway has zero runtime dependencies (stdlib only), so there is no
+# `pip` ecosystem block here. The thing that *does* drift is the pinned
+# version of each GitHub Action used by .github/workflows/. This keeps
+# `actions/checkout`, `actions/setup-python`, etc. current with security
+# fixes from their upstreams.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    groups:
+      # Bundle action updates into one PR per week so the review queue
+      # doesn't fragment into N tiny PRs.
+      github-actions:
+        patterns:
+          - "*"
