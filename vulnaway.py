@@ -782,6 +782,11 @@ def _menu_loop(cfg: Config) -> None:
         "6": ("Configure (ecosystem / output dir)", lambda: _configure(cfg)),
         "7": ("Quit", None),
     }
+    # Choices that produce output the user will want to read before the
+    # next menu redraw pushes it off the top of the terminal. Configure
+    # (6) is interactive already so a Press-Enter prompt would be noise;
+    # Quit (7) exits.
+    pause_after = {"1", "2", "3", "4", "5"}
     while True:
         print()
         print(f"VulnAway  [ecosystem={cfg.ecosystem}  out={cfg.out_dir}]")
@@ -801,6 +806,14 @@ def _menu_loop(cfg: Config) -> None:
             print("\n  interrupted")
         except Exception as exc:  # surfaced to the user, don't crash the menu
             print(f"  error: {exc}")
+        # Keep output on screen until the user acknowledges; otherwise the
+        # immediate menu redraw can scroll a long Inventory off the top.
+        if choice in pause_after:
+            try:
+                input("\nPress Enter to return to the menu...")
+            except EOFError:
+                # Piped/non-interactive stdin: just fall through.
+                return
 
 
 def _print_ecosystems() -> None:
