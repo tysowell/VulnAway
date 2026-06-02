@@ -38,7 +38,7 @@ jobs:
         # SHA-pinned (not @v6) so a compromised maintainer can't re-point
         # the mutable major tag at malicious code. Dependabot can still
         # bump SHA pins -- it understands both forms.
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
         with:
           # Don't persist the GITHUB_TOKEN in .git/config; this job has
           # no need to push back and the read-only token already limits
